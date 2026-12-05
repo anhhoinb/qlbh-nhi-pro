@@ -22,6 +22,7 @@ import {
 } from "firebase/auth";
 
 import { db, auth } from "@/lib/firebase";
+import { updatePaymentDisplay } from "@/lib/payment-display";
 
 import {
   useRouter,
@@ -29,6 +30,8 @@ import {
 
 type OrderTab = {
   id: number;
+  draftId?: string;
+  reservedOrderCode?: string;
   cart: any[];
   customer: any | null;
   useProductVat: boolean;
@@ -48,7 +51,29 @@ type OrderTab = {
 
 export default function POSPage() {
   const router = useRouter();
+const displayQueueRef = useRef<Promise<boolean>>(
+  Promise.resolve(true)
+);
 
+const displaySuccessUntilRef = useRef(0);
+const checkoutLockRef = useRef(false);
+
+const reservedCodePromisesRef = useRef<
+  Map<string, Promise<string>>
+>(new Map());
+
+const sendDisplay = (
+  status: "idle" | "payment" | "success",
+  amount = 0,
+  content = ""
+) => {
+  displayQueueRef.current =
+    displayQueueRef.current.then(() =>
+      updatePaymentDisplay(status, amount, content)
+    );
+
+  return displayQueueRef.current;
+};
   const formatInputMoney = (value: any) => {
   const number = String(value || "").replace(/\D/g, "");
 
@@ -84,8 +109,13 @@ const parseInputMoney = (value: string) => {
     );
   };
 
+const createDraftId = () => {
+  return crypto.randomUUID();
+};
+
   const createEmptyOrder = (id: number): OrderTab => ({
     id,
+    reservedOrderCode: "",
     cart: [],
     customer: null,
     useProductVat: false,
@@ -145,6 +175,26 @@ useEffect(() => {
 
 const [activeOrder, setActiveOrder] =
   useState(1);
+  useEffect(() => {
+  setOrders((prev) => {
+    const needsDraftId = prev.some(
+      (order) => !order.draftId
+    );
+
+    if (!needsDraftId) {
+      return prev;
+    }
+
+    return prev.map((order) =>
+      order.draftId
+        ? order
+        : {
+            ...order,
+            draftId: createDraftId(),
+          }
+    );
+  });
+}, [orders]);
 
 useEffect(() => {
   try {
@@ -1093,6 +1143,109 @@ short_name:
       customerPayAmount - total,
       0
     );
+    useEffect(() => {
+  if (!currentUserInfo?.uid) return;
+
+  let cancelled = false;
+  let bankAmount = 0;
+
+  if (cart.length > 0) {
+    if (
+      paymentMethod === "bank" ||
+      paymentMethod === "transfer"
+    ) {
+      bankAmount = Number(customerPay || 0);
+    }
+
+    if (paymentMethod === "mixed") {
+      bankAmount = Number(splitPayment.bank || 0);
+    }
+  }
+
+  bankAmount = Math.round(bankAmount);
+
+  const syncDisplay = async () => {
+    if (
+      cancelled ||
+      Date.now() < displaySuccessUntilRef.current
+    ) {
+      return;
+    }
+
+    if (
+      !Number.isFinite(bankAmount) ||
+      bankAmount <= 0 ||
+      !currentOrder?.draftId
+    ) {
+      await sendDisplay("idle");
+      return;
+    }
+
+    try {
+      const orderCode =
+        await ensureReservedOrderCode(currentOrder);
+
+      if (
+        cancelled ||
+        Date.now() < displaySuccessUntilRef.current
+      ) {
+        return;
+      }
+
+      const orderNumber = orderCode
+        .replace(/^SON/, "")
+        .replace(/^0+(?=\d)/, "");
+
+      await sendDisplay(
+        "payment",
+        bankAmount,
+        orderNumber
+      );
+    } catch (error) {
+      console.error(
+        "Không thể cấp mã QR thanh toán:",
+        error
+      );
+
+      if (!cancelled) {
+        await sendDisplay("idle");
+      }
+    }
+  };
+
+  const timer = window.setTimeout(
+    () => {
+      void syncDisplay();
+    },
+    Math.max(
+      300,
+      displaySuccessUntilRef.current -
+        Date.now() + 100
+    )
+  );
+
+  const heartbeat = window.setInterval(() => {
+    if (bankAmount > 0) {
+      void syncDisplay();
+    }
+  }, 30000);
+
+  return () => {
+    cancelled = true;
+    window.clearTimeout(timer);
+    window.clearInterval(heartbeat);
+  };
+}, [
+  currentUserInfo?.uid,
+  activeOrder,
+  currentOrder?.draftId,
+  currentOrder?.reservedOrderCode,
+  cart.length,
+  total,
+  customerPay,
+  paymentMethod,
+  splitPayment.bank,
+]);
 
   const getPaymentMethodText =
     (method: string) => {
@@ -1561,29 +1714,26 @@ setTimeout(() => {
     document.body.appendChild(printFrame);
   };
 
-  const getNextOrderCode =
-    async () => {
-      const counterRef =
-        doc(
-          db,
-          "settings",
-          "order_counter"
-        );
+  const getNextOrderCode = async () => {
+  const counterRef = doc(
+    db,
+    "settings",
+    "order_counter"
+  );
 
+  return await runTransaction(
+    db,
+    async (transaction) => {
       const counterSnap =
-        await getDoc(counterRef);
+        await transaction.get(counterRef);
 
-      let nextNumber = 1;
+      const current = counterSnap.exists()
+        ? Number(counterSnap.data()?.current || 0)
+        : 0;
 
-      if (counterSnap.exists()) {
-        const data: any =
-          counterSnap.data();
+      const nextNumber = current + 1;
 
-        nextNumber =
-          Number(data.current || 0) + 1;
-      }
-
-      await setDoc(
+      transaction.set(
         counterRef,
         {
           current: nextNumber,
@@ -1594,7 +1744,121 @@ setTimeout(() => {
       );
 
       return `SON${String(nextNumber).padStart(5, "0")}`;
-    };
+    }
+  );
+};
+const ensureReservedOrderCode = async (
+  order: OrderTab
+): Promise<string> => {
+  if (order.reservedOrderCode) {
+    return order.reservedOrderCode;
+  }
+
+  if (!order.draftId) {
+    throw new Error("Đơn hàng chưa có mã định danh.");
+  }
+
+  const draftId = order.draftId;
+
+  const existingPromise =
+    reservedCodePromisesRef.current.get(draftId);
+
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const promise = (async () => {
+    const counterRef = doc(
+      db,
+      "settings",
+      "order_counter"
+    );
+
+    const reservationRef = doc(
+      db,
+      "order_code_reservations",
+      draftId
+    );
+
+    const orderCode = await runTransaction(
+      db,
+      async (transaction) => {
+        const reservationSnap =
+          await transaction.get(reservationRef);
+
+        if (reservationSnap.exists()) {
+          const savedCode = String(
+            reservationSnap.data()?.orderCode || ""
+          );
+
+          if (!/^SON\d+$/.test(savedCode)) {
+            throw new Error("Mã đơn hàng không hợp lệ.");
+          }
+
+          return savedCode;
+        }
+
+        const counterSnap =
+          await transaction.get(counterRef);
+
+        const current = Number(
+          counterSnap.data()?.current || 0
+        );
+
+        if (
+          !Number.isSafeInteger(current) ||
+          current < 0
+        ) {
+          throw new Error("Bộ đếm đơn hàng không hợp lệ.");
+        }
+
+        const nextNumber = current + 1;
+
+        const newCode =
+          `SON${String(nextNumber).padStart(5, "0")}`;
+
+        transaction.set(
+          counterRef,
+          { current: nextNumber },
+          { merge: true }
+        );
+
+        transaction.set(reservationRef, {
+          orderCode: newCode,
+          draftId,
+          createdByUid: auth.currentUser?.uid || "",
+          createdAt: serverTimestamp(),
+        });
+
+        return newCode;
+      }
+    );
+
+    setOrders((prev) =>
+      prev.map((item) =>
+        item.draftId === draftId
+          ? {
+              ...item,
+              reservedOrderCode: orderCode,
+            }
+          : item
+      )
+    );
+
+    return orderCode;
+  })();
+
+  reservedCodePromisesRef.current.set(
+    draftId,
+    promise
+  );
+
+  try {
+    return await promise;
+  } finally {
+    reservedCodePromisesRef.current.delete(draftId);
+  }
+};
 
     const printTemporaryInvoice = () => {
   if (cart.length === 0) {
@@ -1695,9 +1959,13 @@ setTimeout(() => {
   );
 };
 
-  const checkout =
-    async () => {
-      if (cart.length === 0) {
+  const checkout = async () => {
+  if (checkoutLockRef.current) return;
+
+  checkoutLockRef.current = true;
+
+  try {
+    if (cart.length === 0) {
         alert(
           "Chưa có sản phẩm"
         );
@@ -1725,8 +1993,25 @@ setTimeout(() => {
         }
       }
 
-      const orderCode =
-  await getNextOrderCode();
+      let orderCode: string;
+
+try {
+  if (!currentOrder?.draftId) {
+    alert("Đơn hàng chưa sẵn sàng. Vui lòng thử lại.");
+    return;
+  }
+
+  orderCode =
+    await ensureReservedOrderCode(currentOrder);
+} catch (error) {
+  console.error("Lỗi cấp mã đơn hàng:", error);
+
+  alert(
+    "Không thể cấp mã đơn hàng. Vui lòng kiểm tra kết nối và thử lại."
+  );
+
+  return;
+}
 
 const paymentMethodText =
   getPaymentMethodText(paymentMethod);
@@ -2276,10 +2561,33 @@ console.log(
         });
       });
 
+// Cap nhat man hinh ESP32 sau khi luu don va tru kho
+if (orderRemainingAmount <= 0) {
+  displaySuccessUntilRef.current =
+    Date.now() + 5000;
+
+  void sendDisplay("success");
+} else {
+  displaySuccessUntilRef.current = 0;
+
+  void sendDisplay("idle");
+}
+
 // Chuyển đơn ngay khi giao dịch trừ kho đã hoàn tất.
-resetOrRemoveCurrentOrder();
+    resetOrRemoveCurrentOrder();
+
+  } catch (error) {
+    console.error("Lỗi thanh toán POS:", error);
+
+    alert(
+      "Có lỗi khi lưu đơn hàng. Vui lòng kiểm tra danh sách đơn hàng trước khi thanh toán lại."
+    );
+  } finally {
+    checkoutLockRef.current = false;
+  }
 };
-  const openDiscountModal = () => {
+
+const openDiscountModal = () => {
     setTempDiscountType(discountType);
     setTempDiscountValue(discountValue);
     setTempDiscountCode(discountCode);
