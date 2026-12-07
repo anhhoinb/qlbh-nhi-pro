@@ -377,18 +377,21 @@ useEffect(() => {
     };
 
   const updateCurrentOrder =
-    (changes: Partial<OrderTab>) => {
-      setOrders((prev) =>
-        prev.map((order) =>
-          order.id === activeOrder
-            ? {
-                ...order,
-                ...changes,
-              }
-            : order
-        )
-      );
-    };
+  (changes: Partial<OrderTab>) => {
+    setOrders((prev) =>
+      prev.map((order) =>
+        order.id === activeOrder
+          ? {
+              ...order,
+              ...changes,
+              ...(changes.paymentMethod === "cash"
+                ? { qrEnabled: false }
+                : {}),
+            }
+          : order
+      )
+    );
+  };
 
   const setCart =
     (newCart: any[] | ((prev: any[]) => any[])) => {
