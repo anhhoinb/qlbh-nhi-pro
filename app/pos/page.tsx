@@ -32,6 +32,7 @@ type OrderTab = {
   id: number;
   draftId?: string;
   reservedOrderCode?: string;
+  qrEnabled?: boolean;
   cart: any[];
   customer: any | null;
   useProductVat: boolean;
@@ -57,6 +58,7 @@ const displayQueueRef = useRef<Promise<boolean>>(
 
 const displaySuccessUntilRef = useRef(0);
 const checkoutLockRef = useRef(false);
+const displayActiveRef = useRef(false);
 
 const reservedCodePromisesRef = useRef<
   Map<string, Promise<string>>
@@ -66,11 +68,25 @@ const sendDisplay = (
   status: "idle" | "payment" | "success",
   amount = 0,
   content = ""
-) => {
-  displayQueueRef.current =
-    displayQueueRef.current.then(() =>
-      updatePaymentDisplay(status, amount, content)
-    );
+): Promise<boolean> => {
+  displayQueueRef.current = displayQueueRef.current
+    .catch(() => false)
+    .then(async () => {
+      try {
+        return await updatePaymentDisplay(
+          status,
+          amount,
+          content
+        );
+      } catch (error) {
+        console.warn(
+          "Lỗi đồng bộ màn hình QR:",
+          error
+        );
+
+        return false;
+      }
+    });
 
   return displayQueueRef.current;
 };
@@ -116,6 +132,7 @@ const createDraftId = () => {
   const createEmptyOrder = (id: number): OrderTab => ({
     id,
     reservedOrderCode: "",
+    qrEnabled: false,
     cart: [],
     customer: null,
     useProductVat: false,
@@ -205,8 +222,16 @@ useEffect(() => {
       localStorage.getItem("pos_active_order");
 
     if (savedOrders) {
-      setOrders(JSON.parse(savedOrders));
-    }
+  const restoredOrders: OrderTab[] =
+    JSON.parse(savedOrders);
+
+  setOrders(
+    restoredOrders.map((order) => ({
+      ...order,
+      qrEnabled: false,
+    }))
+  );
+}
 
     if (savedActive) {
       setActiveOrder(Number(savedActive));
@@ -320,6 +345,9 @@ useEffect(() => {
 
   const paymentMethod =
     currentOrder?.paymentMethod || "cash";
+
+    const qrEnabled =
+    currentOrder?.qrEnabled === true;
 
   const customerPay =
     currentOrder?.customerPay || "";
@@ -1149,7 +1177,7 @@ short_name:
   let cancelled = false;
   let bankAmount = 0;
 
-  if (cart.length > 0) {
+  if (cart.length > 0 && qrEnabled) {
     if (
       paymentMethod === "bank" ||
       paymentMethod === "transfer"
@@ -1167,17 +1195,25 @@ short_name:
   const syncDisplay = async () => {
     if (
       cancelled ||
+      checkoutLockRef.current ||
       Date.now() < displaySuccessUntilRef.current
     ) {
       return;
     }
 
+    // Không bật QR thì không cấp mã và không gửi API.
     if (
+      !qrEnabled ||
       !Number.isFinite(bankAmount) ||
       bankAmount <= 0 ||
       !currentOrder?.draftId
     ) {
-      await sendDisplay("idle");
+      // Chỉ gửi lệnh ẩn nếu máy này từng kích hoạt QR.
+      if (displayActiveRef.current) {
+        displayActiveRef.current = false;
+        await sendDisplay("idle");
+      }
+
       return;
     }
 
@@ -1187,6 +1223,7 @@ short_name:
 
       if (
         cancelled ||
+        checkoutLockRef.current ||
         Date.now() < displaySuccessUntilRef.current
       ) {
         return;
@@ -1196,11 +1233,20 @@ short_name:
         .replace(/^SON/, "")
         .replace(/^0+(?=\d)/, "");
 
-      await sendDisplay(
+      displayActiveRef.current = true;
+
+      const success = await sendDisplay(
         "payment",
         bankAmount,
         orderNumber
       );
+
+      if (!success && !cancelled) {
+        console.warn(
+          "Không thể cập nhật màn hình QR."
+        );
+      }
+
     } catch (error) {
       console.error(
         "Không thể cấp mã QR thanh toán:",
@@ -1208,7 +1254,13 @@ short_name:
       );
 
       if (!cancelled) {
-        await sendDisplay("idle");
+        updateCurrentOrder({
+          qrEnabled: false,
+        });
+
+        alert(
+          "Không thể tạo QR thanh toán. Bạn vẫn có thể thanh toán theo cách thông thường."
+        );
       }
     }
   };
@@ -1225,7 +1277,7 @@ short_name:
   );
 
   const heartbeat = window.setInterval(() => {
-    if (bankAmount > 0) {
+    if (qrEnabled && bankAmount > 0) {
       void syncDisplay();
     }
   }, 30000);
@@ -1235,11 +1287,13 @@ short_name:
     window.clearTimeout(timer);
     window.clearInterval(heartbeat);
   };
+
 }, [
   currentUserInfo?.uid,
   activeOrder,
   currentOrder?.draftId,
   currentOrder?.reservedOrderCode,
+  qrEnabled,
   cart.length,
   total,
   customerPay,
@@ -1996,18 +2050,42 @@ const ensureReservedOrderCode = async (
       let orderCode: string;
 
 try {
-  if (!currentOrder?.draftId) {
-    alert("Đơn hàng chưa sẵn sàng. Vui lòng thử lại.");
+  const draftId = currentOrder?.draftId;
+
+  const pendingReservation = draftId
+    ? reservedCodePromisesRef.current.get(draftId)
+    : undefined;
+
+  if (currentOrder?.reservedOrderCode) {
+    orderCode = currentOrder.reservedOrderCode;
+
+  } else if (pendingReservation) {
+  try {
+    orderCode = await pendingReservation;
+  } catch (error) {
+    console.warn("Lỗi giữ mã QR:", error);
+
+    updateCurrentOrder({
+      qrEnabled: false,
+    });
+
+    alert(
+      "Không thể xác định mã QR đã cấp. Vui lòng kiểm tra giao dịch chuyển khoản và nhấn F1 lại để thanh toán."
+    );
+
     return;
   }
 
-  orderCode =
-    await ensureReservedOrderCode(currentOrder);
-} catch (error) {
+  } else {
+    orderCode = await getNextOrderCode();
+  }
+
+} catch (error: any) {
   console.error("Lỗi cấp mã đơn hàng:", error);
 
   alert(
-    "Không thể cấp mã đơn hàng. Vui lòng kiểm tra kết nối và thử lại."
+    "Không thể cấp mã đơn hàng.\n\n" +
+    (error?.message || "Vui lòng kiểm tra kết nối và thử lại.")
   );
 
   return;
@@ -2562,15 +2640,17 @@ console.log(
       });
 
 // Cap nhat man hinh ESP32 sau khi luu don va tru kho
-if (orderRemainingAmount <= 0) {
-  displaySuccessUntilRef.current =
-    Date.now() + 5000;
+// Chỉ điều khiển ESP32 nếu máy này đã kích hoạt QR.
+if (displayActiveRef.current) {
+  displayActiveRef.current = false;
 
-  void sendDisplay("success");
-} else {
-  displaySuccessUntilRef.current = 0;
-
-  void sendDisplay("idle");
+  if (qrEnabled && orderRemainingAmount <= 0) {
+    displaySuccessUntilRef.current = Date.now() + 5000;
+    void sendDisplay("success");
+  } else {
+    displaySuccessUntilRef.current = 0;
+    void sendDisplay("idle");
+  }
 }
 
 // Chuyển đơn ngay khi giao dịch trừ kho đã hoàn tất.
@@ -3827,6 +3907,32 @@ const itemShortName =
                 </option>
               </select>
 
+{(
+  paymentMethod === "bank" ||
+  paymentMethod === "transfer" ||
+  (
+    paymentMethod === "mixed" &&
+    Number(splitPayment.bank || 0) > 0
+  )
+) && cart.length > 0 && (
+  <button
+    type="button"
+    onClick={() => {
+      if (checkoutLockRef.current) return;
+
+      updateCurrentOrder({
+        qrEnabled: !qrEnabled,
+      });
+    }}
+    className={`w-full mt-2 py-2 rounded-lg border text-sm font-semibold transition-colors ${
+      qrEnabled
+        ? "bg-red-50 text-red-600 border-red-300 hover:bg-red-100"
+        : "bg-blue-50 text-blue-600 border-blue-300 hover:bg-blue-100"
+    }`}
+  >
+    {qrEnabled ? "Ẩn QR thanh toán" : "Hiện QR thanh toán"}
+  </button>
+)}
               {paymentMethod === "mixed" && (
                 <button
                   type="button"
