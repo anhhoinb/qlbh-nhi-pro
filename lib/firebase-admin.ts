@@ -6,6 +6,7 @@ import {
 
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
+import { getDatabaseWithUrl } from "firebase-admin/database";
 
 const projectId =
   process.env.FIREBASE_PROJECT_ID?.trim();
@@ -17,6 +18,9 @@ const privateKey =
   process.env.FIREBASE_PRIVATE_KEY
     ?.replace(/\\n/g, "\n")
     .trim();
+
+const databaseURL =
+  process.env.FIREBASE_DATABASE_URL?.trim();
 
 if (!projectId) {
   throw new Error(
@@ -58,7 +62,31 @@ const adminApp =
           clientEmail,
           privateKey,
         }),
+        ...(databaseURL ? { databaseURL } : {}),
       });
 
+// =====================================
+// FIREBASE AUTHENTICATION
+// =====================================
+
 export const adminAuth = getAuth(adminApp);
+
+// =====================================
+// FIRESTORE DATABASE
+// =====================================
+
 export const adminDb = getFirestore(adminApp);
+
+// =====================================
+// REALTIME DATABASE
+// =====================================
+
+export function getAdminRealtimeDb() {
+  if (!databaseURL) {
+    throw new Error(
+      "Thiếu FIREBASE_DATABASE_URL trong biến môi trường"
+    );
+  }
+
+  return getDatabaseWithUrl(databaseURL, adminApp);
+}

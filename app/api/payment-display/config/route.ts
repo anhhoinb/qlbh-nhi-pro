@@ -1,19 +1,22 @@
 
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase-admin";
+
+import {
+  adminAuth,
+  adminDb,
+  getAdminRealtimeDb,
+} from "@/lib/firebase-admin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const configRef = adminDb
-  .collection("settings")
-  .doc("payment_display");
+const DISPLAY_ID = "caka-pos-01";
 
 const defaultConfig = {
   enabled: false,
   bankBin: "970416",
   bankName: "ACB",
-  bankAccount: "12345078",
+  bankAccount: "",
   accountName: "CONG TY TNHH CONG NGHE NHIPRO",
   paymentContent: "CAKA THANH TOAN",
 };
@@ -56,6 +59,13 @@ async function verifyAdmin(req: NextRequest) {
 
     const data = userSnap.data() || {};
 
+    if (
+      data.active !== true ||
+      data.disabled === true
+    ) {
+      return null;
+    }
+
     const role = String(data.role || "")
       .trim()
       .toLowerCase();
@@ -77,7 +87,7 @@ async function verifyAdmin(req: NextRequest) {
 }
 
 // =====================================
-// DOC CAU HINH NGAN HANG
+// DOC CAU HINH NGAN HANG TU RTDB
 // =====================================
 
 export async function GET(req: NextRequest) {
@@ -91,20 +101,32 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const snapshot = await configRef.get();
+    const realtimeDb = getAdminRealtimeDb();
 
-    const data = snapshot.data() || {};
+    const snapshot = await realtimeDb
+      .ref("paymentConfig")
+      .get();
+
+    const data = snapshot.val() || {};
 
     return json({
       enabled: data.enabled === true,
-      bankBin: data.bankBin ?? defaultConfig.bankBin,
-      bankName: data.bankName ?? defaultConfig.bankName,
+
+      bankBin:
+        data.bankBin ?? defaultConfig.bankBin,
+
+      bankName:
+        data.bankName ?? defaultConfig.bankName,
+
       bankAccount:
         data.bankAccount ?? defaultConfig.bankAccount,
+
       accountName:
         data.accountName ?? defaultConfig.accountName,
+
       paymentContent:
-        data.paymentContent ?? defaultConfig.paymentContent,
+        data.paymentContent ??
+        defaultConfig.paymentContent,
     });
 
   } catch (error) {
@@ -118,7 +140,7 @@ export async function GET(req: NextRequest) {
 }
 
 // =====================================
-// LUU CAU HINH NGAN HANG
+// LUU CAU HINH NGAN HANG VAO RTDB
 // =====================================
 
 export async function POST(req: NextRequest) {
@@ -132,7 +154,27 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
+    let body: any;
+
+    try {
+      body = await req.json();
+    } catch {
+      return json(
+        { error: "Dữ liệu không hợp lệ" },
+        400
+      );
+    }
+
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
+      return json(
+        { error: "Dữ liệu không hợp lệ" },
+        400
+      );
+    }
 
     const enabled = body.enabled === true;
 
@@ -149,9 +191,15 @@ export async function POST(req: NextRequest) {
       String(body.accountName || "").trim();
 
     const paymentContent =
-      String(body.paymentContent || "").trim();
+      String(
+        body.paymentContent || "CAKA THANH TOAN"
+      )
+        .trim()
+        .toUpperCase();
 
-    // KIEM TRA MA NGAN HANG
+    // =====================================
+    // KIEM TRA CAU HINH
+    // =====================================
 
     if (!/^\d{6}$/.test(bankBin)) {
       return json(
@@ -159,8 +207,6 @@ export async function POST(req: NextRequest) {
         400
       );
     }
-
-    // KIEM TRA SO TAI KHOAN
 
     if (!/^\d{4,25}$/.test(bankAccount)) {
       return json(
@@ -184,8 +230,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (
-      paymentContent.length > 25 ||
-      !/^[A-Za-z0-9 ]*$/.test(paymentContent)
+      !/^[A-Z0-9 ]{1,25}$/.test(paymentContent)
     ) {
       return json(
         {
@@ -196,34 +241,46 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const displayRef = adminDb
-      .collection("paymentDisplays")
-      .doc("caka-pos-01");
+    // =====================================
+    // KET NOI REALTIME DATABASE
+    // =====================================
 
-    const batch = adminDb.batch();
+    const realtimeDb = getAdminRealtimeDb();
 
-    batch.set(configRef, {
+    const now = Date.now();
+
+    const config = {
       enabled,
       bankBin,
       bankName,
       bankAccount,
       accountName,
       paymentContent,
-      updatedAt: Date.now(),
+      updatedAt: now,
       updatedBy: admin.uid,
       updatedByEmail: admin.email || "",
-    });
+    };
 
-    // XOA TRANG THAI QR CU KHI DOI TAI KHOAN
-
-    batch.set(displayRef, {
+    const idleDisplay = {
       status: "idle",
       amount: 0,
       content: "",
-      updatedAt: Date.now(),
-    });
+      orderNumber: "",
+      updatedAt: now,
+      updatedBy: admin.uid,
+    };
 
-    await batch.commit();
+    // =====================================
+    // LUU CAU HINH VA XOA QR CU
+    // CAP NHAT DONG THOI
+    // =====================================
+
+    await realtimeDb.ref().update({
+      paymentConfig: config,
+
+      [`paymentDisplays/${DISPLAY_ID}`]:
+        idleDisplay,
+    });
 
     return json({
       success: true,

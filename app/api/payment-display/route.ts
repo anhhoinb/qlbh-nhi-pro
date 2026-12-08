@@ -1,20 +1,17 @@
-
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase-admin";
+
+import {
+  adminAuth,
+  adminDb,
+  getAdminRealtimeDb,
+} from "@/lib/firebase-admin";
+
 import { timingSafeEqual } from "node:crypto";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const DISPLAY_ID = "caka-pos-01";
-
-const displayRef = adminDb
-  .collection("paymentDisplays")
-  .doc(DISPLAY_ID);
-
-const configRef = adminDb
-  .collection("settings")
-  .doc("payment_display");
 
 const headers = {
   "Cache-Control": "no-store, max-age=0",
@@ -61,13 +58,11 @@ function verifyDeviceKey(
 }
 
 // =====================================
-// DOC CAU HINH QR TU FIREBASE
+// CHUAN HOA CAU HINH NGAN HANG
 // =====================================
 
-async function getPaymentConfig() {
-  const snapshot = await configRef.get();
-
-  const data = snapshot.data() || {};
+function normalizeConfig(data: any) {
+  data = data || {};
 
   return {
     enabled: data.enabled === true,
@@ -97,18 +92,34 @@ async function getPaymentConfig() {
 }
 
 // =====================================
+// DOC CAU HINH TU REALTIME DATABASE
+// =====================================
+
+async function getPaymentConfig() {
+  const realtimeDb = getAdminRealtimeDb();
+
+  const snapshot = await realtimeDb
+    .ref("paymentConfig")
+    .get();
+
+  return normalizeConfig(snapshot.val());
+}
+
+// =====================================
 // KIEM TRA CAU HINH NGAN HANG
 // =====================================
 
 function isValidConfig(
-  config: Awaited<ReturnType<typeof getPaymentConfig>>
+  config: ReturnType<typeof normalizeConfig>
 ) {
   return (
     /^\d{6}$/.test(config.bankBin) &&
     /^\d{4,25}$/.test(config.bankAccount) &&
     config.bankName.length > 0 &&
     config.accountName.length > 0 &&
-    /^[A-Z0-9 ]{1,25}$/.test(config.paymentContent)
+    /^[A-Z0-9 ]{1,25}$/.test(
+      config.paymentContent
+    )
   );
 }
 
@@ -138,6 +149,7 @@ function createPaymentContent(
 
 // =====================================
 // ESP32 DOC DU LIEU THANH TOAN
+// KHONG DOC FIRESTORE
 // =====================================
 
 export async function GET(req: NextRequest) {
@@ -162,6 +174,12 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    // =====================================
+    // DOC CAU HINH VA TRANG THAI TU RTDB
+    // =====================================
+
+    const realtimeDb = getAdminRealtimeDb();
+
     const config = await getPaymentConfig();
 
     if (!config.enabled) {
@@ -172,13 +190,15 @@ export async function GET(req: NextRequest) {
       return json(idleState(false));
     }
 
-    const snapshot = await displayRef.get();
+    const snapshot = await realtimeDb
+      .ref(`paymentDisplays/${DISPLAY_ID}`)
+      .get();
 
-    if (!snapshot.exists) {
+    if (!snapshot.exists()) {
       return json(idleState(true));
     }
 
-    const data = snapshot.data() || {};
+    const data = snapshot.val() || {};
 
     const status = String(
       data.status || "idle"
@@ -198,7 +218,10 @@ export async function GET(req: NextRequest) {
       return json(idleState(true));
     }
 
-    // Khong hien thi QR cu qua 60 giay.
+    // =====================================
+    // KHONG HIEN THI QR CU QUA 60 GIAY
+    // =====================================
+
     if (
       status === "payment" &&
       age > 60000
@@ -206,7 +229,10 @@ export async function GET(req: NextRequest) {
       return json(idleState(true));
     }
 
-    // Trang thai hoan tat chi ton tai 5 giay.
+    // =====================================
+    // HOAN TAT CHI HIEN THI 5 GIAY
+    // =====================================
+
     if (
       status === "success" &&
       age > 5000
@@ -243,8 +269,10 @@ export async function GET(req: NextRequest) {
       return json(idleState(true));
     }
 
-    // Khong hien thi lai QR cu neu cau hinh
-    // ngan hang da thay doi.
+    // =====================================
+    // KHONG HIEN THI QR CU NEU DOI NGAN HANG
+    // =====================================
+
     if (
       data.bankBin !== config.bankBin ||
       data.bankAccount !== config.bankAccount ||
@@ -325,7 +353,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Kiem tra tai khoan nhan vien.
+    // =====================================
+    // KIEM TRA QUYEN NHAN VIEN
+    // VAN SU DUNG FIRESTORE
+    // =====================================
+
     const userSnapshot = await adminDb
       .collection("users")
       .doc(uid)
@@ -337,7 +369,7 @@ export async function POST(req: NextRequest) {
     if (
       !userSnapshot.exists ||
       userData.disabled === true ||
-      userData.active === false
+      userData.active !== true
     ) {
       return json(
         { error: "Access denied" },
@@ -363,6 +395,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // =====================================
+    // KIEM TRA DU LIEU GUI TU POS
+    // =====================================
+
     let body: any;
 
     try {
@@ -374,7 +410,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!body || typeof body !== "object") {
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
       return json(
         { error: "Invalid request" },
         400
@@ -389,14 +429,14 @@ export async function POST(req: NextRequest) {
       body.amount || 0
     );
 
-    // POS gui phan so cua ma don hang
-    // Vi du: SON02323 -> 2323
     const orderNumber = String(
       body.content || ""
     ).trim();
 
     if (
-      !["idle", "payment", "success"].includes(status)
+      !["idle", "payment", "success"].includes(
+        status
+      )
     ) {
       return json(
         { error: "Invalid status" },
@@ -435,10 +475,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // =====================================
+    // KET NOI REALTIME DATABASE
+    // =====================================
+
+    const realtimeDb = getAdminRealtimeDb();
+
+    const displayRef = realtimeDb.ref(
+      `paymentDisplays/${DISPLAY_ID}`
+    );
+
     const config = await getPaymentConfig();
 
-    // Neu tat QR trong Quan tri
-    // thi ESP32 chi hien thi man hinh cho.
+    // =====================================
+    // NEU TAT QR TRONG QUAN TRI
+    // =====================================
+
     if (!config.enabled) {
       await displayRef.set({
         status: "idle",
@@ -456,6 +508,10 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    // =====================================
+    // KIEM TRA CAU HINH NGAN HANG
+    // =====================================
+
     if (!isValidConfig(config)) {
       return json(
         { error: "Invalid bank configuration" },
@@ -470,6 +526,11 @@ export async function POST(req: NextRequest) {
             orderNumber
           )
         : "";
+
+    // =====================================
+    // GHI DU LIEU QR VAO REALTIME DATABASE
+    // KHONG GHI FIRESTORE
+    // =====================================
 
     await displayRef.set({
       status,
