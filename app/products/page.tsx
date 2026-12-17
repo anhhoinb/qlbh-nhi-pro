@@ -102,6 +102,21 @@ export default function ProductsPage() {
 
   // SEARCH + PAGINATION
   const [search, setSearch] = useState("");
+  const [costFilter, setCostFilter] = useState("all");
+  const [vatFilter, setVatFilter] = useState("all");
+  const [costFrom, setCostFrom] = useState("");
+  const [costTo, setCostTo] = useState("");
+  const [showCostRange, setShowCostRange] = useState(false);
+  const costFilterRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const close = (event: MouseEvent) => {
+      if (!costFilterRef.current?.contains(event.target as Node)) setShowCostRange(false);
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setShowCostRange(false); };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", escape);
+    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", escape); };
+  }, []);
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(15);
   // Sắp xếp tồn kho tạm thời; tải lại trang sẽ trở về thứ tự mặc định.
@@ -1224,6 +1239,19 @@ successCount++;
   // SEARCH
   const filteredProducts = products.filter((item: any) => {
     const keyword = search.toLowerCase();
+    if (vatFilter !== "all" && Number(item.tax ?? 0) !== Number(vatFilter)) return false;
+    if (canViewCostPrice && costFilter !== "all") {
+      const cost = Number(item.capital_price ?? 0);
+      if (!Number.isFinite(cost)) return false;
+      if (costFilter === "custom") {
+        if (costFrom !== "" && cost < Number(costFrom)) return false;
+        if (costTo !== "" && cost > Number(costTo)) return false;
+      } else {
+        const [lower, upper] = costFilter.split(":");
+        if (cost < Number(lower)) return false;
+        if (upper !== "" && cost >= Number(upper)) return false;
+      }
+    }
 
     const itemName=(item.name||"").toLowerCase();
     const itemMain=(item.main_name||"").toLowerCase();
@@ -1761,19 +1789,47 @@ successCount++;
           </div>
 )}
 
-        {/* SEARCH */}
-        <div className="bg-white p-2 sm:p-3 rounded-xl shadow-sm border border-slate-200 mb-3">
+        {/* SEARCH + FILTERS */}
+        <div className="bg-white p-2 sm:p-3 rounded-xl shadow-sm border border-slate-200 mb-3 flex flex-wrap items-center gap-2">
           <input
             type="text"
             placeholder="Tìm theo tên, mã sản phẩm hoặc vị trí..."
             autoComplete="off"
-            className="w-full border border-slate-300 bg-white px-3 py-2 rounded-lg text-sm text-black outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+            className="w-full sm:w-auto sm:flex-1 sm:min-w-[180px] border border-slate-300 bg-white px-3 py-2 rounded-lg text-sm text-black outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
               setCurrentPage(1);
             }}
           />
+          {canViewCostPrice && (
+            <div ref={costFilterRef} className="relative min-w-0">
+              <select aria-label="Lọc giá vốn" value={costFilter}
+                onClick={() => { if (costFilter === "custom") setShowCostRange(true); }}
+                onChange={(e) => { setCostFilter(e.target.value); setShowCostRange(e.target.value === "custom"); setCurrentPage(1); }}
+                className="h-[38px] max-w-full rounded-lg border border-slate-300 bg-white px-2 text-sm text-slate-900">
+                <option value="all">Giá vốn: Tất cả</option>
+                {[[0,10000],[10000,20000],[20000,30000],[30000,50000],[50000,100000],[100000,200000],[200000,500000],[500000,1000000]].map(([from, to]) => (
+                  <option key={from} value={`${from}:${to}`}>{formatMoney(from)} – {formatMoney(to)}</option>
+                ))}
+                <option value="1000000:">Từ 1.000.000đ trở lên</option>
+                <option value="custom">{costFilter === "custom" && (costFrom || costTo) ? `${costFrom ? formatMoney(costFrom) : "0đ"} – ${costTo ? formatMoney(costTo) : "Không giới hạn"}` : "Khoảng giá tùy chỉnh"}</option>
+              </select>
+              {costFilter === "custom" && showCostRange && (
+                <div className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1 z-30 flex w-[260px] max-w-[80vw] items-center gap-1 rounded-lg border border-slate-300 bg-white p-1 shadow-lg">
+                  <input autoFocus aria-label="Giá vốn từ" title="Giá vốn từ (VNĐ)" placeholder="Từ (đ)" inputMode="numeric" value={formatMoneyInput(costFrom)} onChange={(e) => { setCostFrom(getRawMoneyInput(e.target.value)); setCurrentPage(1); }} className="h-8 min-w-0 flex-1 rounded border border-slate-300 px-2 text-sm text-slate-900" />
+                  <span className="text-slate-500">–</span>
+                  <input aria-label="Giá vốn đến" title="Giá vốn đến (VNĐ)" placeholder="Đến (đ)" inputMode="numeric" value={formatMoneyInput(costTo)} onChange={(e) => { setCostTo(getRawMoneyInput(e.target.value)); setCurrentPage(1); }} className="h-8 min-w-0 flex-1 rounded border border-slate-300 px-2 text-sm text-slate-900" />
+                </div>
+              )}
+            </div>
+          )}
+          <select aria-label="Lọc VAT" value={vatFilter} onChange={(e) => { setVatFilter(e.target.value); setCurrentPage(1); }} className="h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-sm text-slate-900">
+            <option value="all">VAT: Tất cả</option>
+            {[0,5,8,10].map((n) => <option key={n} value={n}>VAT {n}%</option>)}
+          </select>
+          <button type="button" onClick={() => { setSearch(""); setCostFilter("all"); setVatFilter("all"); setCostFrom(""); setCostTo(""); setShowCostRange(false); setCurrentPage(1); }} className="h-[38px] whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-700 hover:bg-slate-100">Xóa lọc</button>
+          <span className="whitespace-nowrap text-xs text-slate-500">{filteredProducts.length.toLocaleString("vi-VN")} sản phẩm</span>
         </div>
 
         {selectedProductIds.length > 0 && (
